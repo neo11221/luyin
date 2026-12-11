@@ -2,7 +2,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import type { PlaqueModel } from '../lib/plaque'
-import type { PlaqueColors, RenderMesh } from '../lib/types'
+import type { OsmColors, PlaqueColors, RenderMesh } from '../lib/types'
 
 export interface ViewportHandle {
   snapshot: () => string
@@ -12,6 +12,8 @@ export interface ViewportHandle {
 interface ViewportProps {
   model: PlaqueModel | null
   colors: PlaqueColors
+  osmColors: OsmColors
+  frameColor: string
   baseMm: number
   autoRotate: boolean
   frameToken: string
@@ -79,7 +81,7 @@ function solidGeometry(mesh: RenderMesh): THREE.BufferGeometry {
 }
 
 export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewport(
-  { model, colors, baseMm, autoRotate, frameToken, busy, status },
+  { model, colors, osmColors, frameColor, baseMm, autoRotate, frameToken, busy, status },
   ref,
 ) {
   const host = useRef<HTMLDivElement>(null)
@@ -225,7 +227,14 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
     if (!model) return
     const baseMesh = new THREE.Mesh(
       paintBase(model.base, colors.base, colors.terrain, baseMm),
-      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.84, metalness: 0 }),
+      new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.84,
+        metalness: 0,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      }),
     )
     baseMesh.castShadow = true
     baseMesh.receiveShadow = true
@@ -246,7 +255,23 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
       textMesh.castShadow = true
       plaque.add(textMesh)
     }
-  }, [model, colors, baseMm])
+    if (model.frame) {
+      const frameMesh = new THREE.Mesh(
+        solidGeometry(model.frame),
+        new THREE.MeshStandardMaterial({ color: frameColor, roughness: 0.62, metalness: 0 }),
+      )
+      frameMesh.castShadow = true
+      plaque.add(frameMesh)
+    }
+    for (const layer of model.layers) {
+      const layerMesh = new THREE.Mesh(
+        solidGeometry(layer.mesh),
+        new THREE.MeshStandardMaterial({ color: osmColors[layer.id], roughness: 0.5, metalness: 0.02 }),
+      )
+      layerMesh.castShadow = true
+      plaque.add(layerMesh)
+    }
+  }, [model, colors, osmColors, frameColor, baseMm])
 
   useEffect(() => {
     if (!model || framed.current === frameToken) return
@@ -267,7 +292,10 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
   return (
     <div className="viewport">
       <div className="viewport-canvas" ref={host} />
-      <div className="viewport-caption">方框是 P2S 的 256 mm 底板 · 拖曳旋轉，滾輪縮放</div>
+      <div className="viewport-caption">
+        方框是 P2S 的 256 mm 底板 · 拖曳旋轉，滾輪縮放
+        <span className="osm-credit">© OpenStreetMap contributors</span>
+      </div>
       {!model ? <div className="viewport-status">{status}</div> : null}
       {busy && model ? <div className="viewport-pill">{status}</div> : null}
     </div>

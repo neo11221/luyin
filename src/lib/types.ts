@@ -35,6 +35,39 @@ export interface PlaqueColors {
   text: string
 }
 
+export interface OsmToggles {
+  water: boolean
+  river: boolean
+  building: boolean
+  road: boolean
+}
+
+export interface OsmColors {
+  water: string
+  river: string
+  building: string
+  road: string
+}
+
+export interface LonLat {
+  lat: number
+  lon: number
+}
+
+/** A printable area. Outer is counter-clockwise; holes are clockwise. */
+export interface MapPolygon {
+  outer: LonLat[]
+  holes: LonLat[][]
+}
+
+/** Water and buildings are polygons. Rivers and roads are open lines. */
+export interface MapFeatures {
+  water: MapPolygon[]
+  rivers: LonLat[][]
+  buildings: MapPolygon[]
+  roads: LonLat[][]
+}
+
 export interface DemGrid {
   cols: number
   rows: number

@@ -5,11 +5,10 @@ import { resamplePolyline } from './geo'
 import type { ManifoldKernel } from './kernel'
 import { getKernel } from './kernel'
 import { fitGeo, geoWindow, makeLayout, mmToLonLat, projectTrack, type GeoFit } from './layout'
+import { selectForPlaque } from './osm'
 import { polyBounds } from './shapes'
 import { layoutText, type TextLine } from './text'
-import type { DemGrid, RenderMesh, ShapeId, TextAlign, TrackPoint } from './types'
-import type { Poly } from './shapes'
-
+import type { DemGrid, MapFeatures, RenderMesh, ShapeId, TextAlign, TrackPoint } from './types'
 export interface PlaqueRequest {
   track: TrackPoint[]
   dem: DemGrid
@@ -25,12 +24,23 @@ export interface PlaqueRequest {
   lines: TextLine[]
   font: Font | null
   resolution?: number
+  frameEnabled?: boolean
+  frameWidthMm?: number
+  frameHeightMm?: number
+  mapFeatures?: MapFeatures | null
+}
+
+export interface PlaqueLayer {
+  id: 'water' | 'river' | 'building' | 'road'
+  mesh: RenderMesh
 }
 
 export interface PlaqueModel {
   base: RenderMesh
   route: RenderMesh | null
   text: RenderMesh | null
+  frame: RenderMesh | null
+  layers: PlaqueLayer[]
   reliefMm: number
   elevationMin: number
   elevationMax: number
@@ -100,13 +110,6 @@ function heightfield(kernel: ManifoldKernel, cols: number, rows: number, width: 
       triVerts: new Uint32Array(tris),
     }),
   )
-}
-
-function extrudeShape(kernel: ManifoldKernel, polygon: Poly, height: number) {
-  const section = new kernel.CrossSection([polygon])
-  const solid = section.extrude(height)
-  section.delete()
-  return solid
 }
 
 function placeGlyphs(
@@ -232,11 +235,40 @@ export function buildPlaqueWith(kernel: ManifoldKernel, request: PlaqueRequest):
     const field = keep(
       heightfield(kernel, cols, rows, spanX + 1.2, spanY + 1.2, (x, y) => surface(x + (bounds.minX + bounds.maxX) / 2, y + (bounds.minY + bounds.maxY) / 2)),
     )
-    // The helper above builds a field centered on the origin. Shift it onto the polygon.
     const centerX = (bounds.minX + bounds.maxX) / 2
     const centerY = (bounds.minY + bounds.maxY) / 2
     const placedField = keep(field.translate([centerX, centerY, 0]))
-    const prism = keep(extrudeShape(kernel, layout.polygon, prismHeight))
+    const showText = request.textEnabled && request.lines.some((line) => line.text.trim())
+    const useFrame = Boolean(request.frameEnabled) && !showText
+    const outer = keep(new kernel.CrossSection([layout.polygon]))
+    let inner = outer
+    let frame: RenderMesh | null = null
+    if (useFrame) {
+      const rim = Math.min(8, Math.max(0.8, request.frameWidthMm ?? 2.4))
+      const frameTop = baseMm + Math.min(6, Math.max(0.4, request.frameHeightMm ?? 2))
+      try {
+        const opening = outer.offset(-rim, 'Miter', 3)
+        const terrainFoot = opening.isEmpty() ? opening : opening.offset(-0.2, 'Miter', 3)
+        const footprint = !terrainFoot.isEmpty() && terrainFoot.area() > 20 ? terrainFoot : opening
+        if (!opening.isEmpty() && opening.area() > 20 && !footprint.isEmpty()) {
+          inner = keep(footprint)
+          const wall = keep(outer.extrude(frameTop))
+          const hole = keep(opening.extrude(frameTop + 1))
+          const ring = keep(wall.subtract(hole))
+          if (footprint !== opening) opening.delete()
+          if (terrainFoot !== footprint && terrainFoot !== opening) terrainFoot.delete()
+          if (!ring.isEmpty() && ring.volume() > 0.4) frame = shiftAboveBed(toPlainMesh(ring))
+          else warnings.push('外框太薄，這次先不做外框。')
+        } else {
+          opening.delete()
+          if (terrainFoot !== opening) terrainFoot.delete()
+          warnings.push('外框太寬，這次先不做外框。')
+        }
+      } catch {
+        warnings.push('外框沒有順利做出來，這次先用整面底板。')
+      }
+    }
+    const prism = keep(inner.extrude(prismHeight))
     const baseSolid = keep(placedField.intersect(prism))
     let base = shiftAboveBed(toPlainMesh(baseSolid))
 
@@ -304,6 +336,104 @@ export function buildPlaqueWith(kernel: ManifoldKernel, request: PlaqueRequest):
       }
     }
 
+    const layers: PlaqueLayer[] = []
+    const features = request.mapFeatures
+    if (features) {
+      const drape = (section: any, raise: number) => {
+        if (section.isEmpty() || !(section.area() > 0.04)) {
+          section.delete()
+          return null
+        }
+        const clipped = section.intersect(inner)
+        section.delete()
+        if (clipped.isEmpty() || !(clipped.area() > 0.04)) {
+          clipped.delete()
+          return null
+        }
+        const solid = clipped.extrude(2)
+        clipped.delete()
+        const warped = solid.warp((vertex: number[]) => {
+          const ground = surface(vertex[0], vertex[1])
+          const top = ground + raise
+          vertex[2] = vertex[2] < 1 ? Math.max(0.15, top - 0.3) : top
+        })
+        solid.delete()
+        const cut = warped.intersect(prism)
+        warped.delete()
+        if (cut.isEmpty() || !(cut.volume() > 0.02)) {
+          cut.delete()
+          return null
+        }
+        const mesh = shiftAboveBed(toPlainMesh(cut as never))
+        cut.delete()
+        return mesh
+      }
+      const projectRing = (ring: { lat: number; lon: number }[]) =>
+        projectTrack(ring.map((point) => ({ ...point, ele: 0, time: null })), fit).map((point) => [point.x, point.y] as [number, number])
+      const wind = (ring: [number, number][], counterClockwise: boolean) => {
+        let area = 0
+        for (let i = 0; i < ring.length; i++) {
+          const next = ring[(i + 1) % ring.length]
+          area += ring[i][0] * next[1] - next[0] * ring[i][1]
+        }
+        return area > 0 === counterClockwise ? ring : [...ring].reverse()
+      }
+      const chosen = selectForPlaque(features, {
+        mmPerM: fit.mmPerM,
+        route: request.track,
+        box: geoWindow(fit),
+      })
+      const addPolygons = (id: PlaqueLayer['id'], polygons: { outer: { lat: number; lon: number }[]; holes: { lat: number; lon: number }[][] }[]) => {
+        const contours = polygons.flatMap((polygon) => {
+          const outer = wind(projectRing(polygon.outer), true)
+          if (outer.length < 3) return []
+          return [outer, ...polygon.holes.map((hole) => wind(projectRing(hole), false)).filter((hole) => hole.length >= 3)]
+        })
+        if (!contours.length) return
+        try {
+          const section = new kernel.CrossSection(contours as never, 'NonZero')
+          const mesh = drape(section, 0.45)
+          if (mesh) layers.push({ id, mesh })
+        } catch {
+          warnings.push('有一層開放街圖沒有貼上地形，這次先略過。')
+        }
+      }
+      const bufferLine = (line: [number, number][], radius: number): [number, number][] | null => {
+        if (line.length < 2) return null
+        const left: [number, number][] = []
+        const right: [number, number][] = []
+        for (let i = 0; i < line.length; i++) {
+          const prev = line[Math.max(0, i - 1)]
+          const next = line[Math.min(line.length - 1, i + 1)]
+          let dx = next[0] - prev[0]
+          let dy = next[1] - prev[1]
+          const length = Math.hypot(dx, dy) || 1
+          dx /= length
+          dy /= length
+          left.push([line[i][0] - dy * radius, line[i][1] + dx * radius])
+          right.push([line[i][0] + dy * radius, line[i][1] - dx * radius])
+        }
+        return wind([...left, ...right.reverse()], true)
+      }
+      const addLines = (id: PlaqueLayer['id'], lines: { lat: number; lon: number }[][], radius: number) => {
+        const ribbons = lines
+          .map((line) => bufferLine(projectRing(line), radius))
+          .filter((ribbon): ribbon is [number, number][] => Boolean(ribbon && ribbon.length >= 4))
+        if (!ribbons.length) return
+        try {
+          const section = new kernel.CrossSection(ribbons as never, 'NonZero')
+          const mesh = drape(section, 0.45)
+          if (mesh) layers.push({ id, mesh })
+        } catch {
+          warnings.push('有一層開放街圖沒有貼上地形，這次先略過。')
+        }
+      }
+      addPolygons('water', chosen.water)
+      addLines('river', chosen.rivers, 0.65)
+      addPolygons('building', chosen.buildings)
+      addLines('road', chosen.roads, 0.4)
+    }
+
     if (request.sizeMm > 240) warnings.push('最長邊超過 240 mm。P2S 底板是 256 mm，建議再留一點邊。')
     if (request.routeWidthMm < 1.1) warnings.push('路線寬度小於 1.1 mm，0.4 mm 噴嘴可能印不穩。')
     if (request.textEnabled && request.textHeightMm < 0.5) warnings.push('文字高度小於 0.5 mm，銘牌會很淺。')
@@ -315,6 +445,8 @@ export function buildPlaqueWith(kernel: ManifoldKernel, request: PlaqueRequest):
       base,
       route,
       text,
+      frame,
+      layers,
       reliefMm,
       elevationMin,
       elevationMax,

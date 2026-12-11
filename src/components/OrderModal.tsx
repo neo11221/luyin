@@ -12,6 +12,7 @@ interface OrderModalProps {
 
 export function OrderModal({ imageUrl, code, shareUrl, sizeMm, sizeId, onClose }: OrderModalProps) {
   const [copied, setCopied] = useState<'code' | 'link' | null>(null)
+  const [storeNotice, setStoreNotice] = useState<string | null>(null)
   const size = findSize(sizeMm, sizeId)
   const sizeLabel = size ? `${size.label}（${size.approx}）` : `最長邊 ${sizeMm} mm`
   const priceLabel = size ? `NT$${size.price.toLocaleString('zh-TW')}` : '售價見賣場'
@@ -24,19 +25,37 @@ export function OrderModal({ imageUrl, code, shareUrl, sizeMm, sizeId, onClose }
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  async function copy(value: string, which: 'code' | 'link') {
+  async function writeClipboard(value: string) {
     try {
       await navigator.clipboard.writeText(value)
+      return true
     } catch {
-      const area = document.createElement('textarea')
-      area.value = value
-      document.body.appendChild(area)
-      area.select()
-      document.execCommand('copy')
-      area.remove()
+      try {
+        const area = document.createElement('textarea')
+        area.value = value
+        document.body.appendChild(area)
+        area.select()
+        const ok = document.execCommand('copy')
+        area.remove()
+        return ok
+      } catch {
+        return false
+      }
     }
+  }
+
+  async function copy(value: string, which: 'code' | 'link') {
+    if (!(await writeClipboard(value))) return
     setCopied(which)
     window.setTimeout(() => setCopied((current) => (current === which ? null : current)), 1600)
+  }
+
+  async function openStore() {
+    if (await writeClipboard(code)) {
+      setCopied('code')
+      setStoreNotice('訂製碼已複製，下單後在問答中心直接貼上即可')
+    }
+    window.open(storeUrl, '_blank', 'noopener,noreferrer')
   }
 
   function downloadPreview() {
@@ -70,10 +89,11 @@ export function OrderModal({ imageUrl, code, shareUrl, sizeMm, sizeId, onClose }
           <button type="button" onClick={downloadPreview} disabled={!imageUrl}>
             下載預覽圖
           </button>
-          <button type="button" className="go" onClick={() => window.open(storeUrl, '_blank', 'noopener,noreferrer')}>
+          <button type="button" className="go" onClick={() => void openStore()}>
             前往賣貨便下單
           </button>
         </div>
+        {storeNotice ? <p className="notice">{storeNotice}</p> : null}
 
         <ol className="steps">
           <li>複製訂製碼</li>

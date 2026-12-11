@@ -11,7 +11,13 @@ import { encode3mf, encodeStl, unionMeshes } from './lib/export'
 import { demSourceLabel, safeFilename } from './lib/format'
 import { fieldsFromStats, parseGpx } from './lib/gpx'
 import { getKernel, type ManifoldKernel } from './lib/kernel'
+import { featureCount, fetchMapFeatures } from './lib/osm'
 import {
+  DEFAULT_FRAME_COLOR,
+  DEFAULT_FRAME_HEIGHT_MM,
+  DEFAULT_FRAME_WIDTH_MM,
+  DEFAULT_OSM_COLORS,
+  DEFAULT_OSM_TOGGLES,
   MODEL_RESOLUTION,
   captureOrder,
   decodeOrder,
@@ -24,7 +30,7 @@ import {
 } from './lib/orderCode'
 import { buildPlaqueWith, terrainBounds, type PlaqueModel } from './lib/plaque'
 import { linesFromFields } from './lib/text'
-import type { DemGrid, DemSource, ShapeId, TrackPoint, TrackStats } from './lib/types'
+import type { DemGrid, DemSource, MapFeatures, ShapeId, TrackPoint, TrackStats } from './lib/types'
 
 const initialDraft: Draft = {
   shape: 'portrait',
@@ -40,6 +46,12 @@ const initialDraft: Draft = {
   fields: { title: '', date: '', distance: '', time: '', elevation: '', name: '' },
   colors: { base: '#e7e0d4', terrain: '#cbbfa8', route: '#e23d2b', text: '#1c1916' },
   autoRotate: false,
+  frameEnabled: false,
+  frameWidthMm: DEFAULT_FRAME_WIDTH_MM,
+  frameHeightMm: DEFAULT_FRAME_HEIGHT_MM,
+  frameColor: DEFAULT_FRAME_COLOR,
+  osm: { ...DEFAULT_OSM_TOGGLES },
+  osmColors: { ...DEFAULT_OSM_COLORS },
 }
 
 function meshExtent(model: PlaqueModel): { x: number; y: number; z: number; triangles: number } {
@@ -49,7 +61,7 @@ function meshExtent(model: PlaqueModel): { x: number; y: number; z: number; tria
   let maxY = -Infinity
   let maxZ = 0
   let triangles = 0
-  for (const mesh of [model.base, model.route, model.text]) {
+  for (const mesh of [model.base, model.route, model.text, model.frame, ...model.layers.map((layer) => layer.mesh)]) {
     if (!mesh) continue
     triangles += mesh.indices.length / 3
     const p = mesh.positions
@@ -94,12 +106,18 @@ export function App() {
     sizeMm: number
     sizeId: string
   } | null>(null)
+  const [mapFeatures, setMapFeatures] = useState<MapFeatures | null>(null)
+  const [osmNote, setOsmNote] = useState<string | null>(null)
   const isAdmin = new URLSearchParams(window.location.search).get('admin') === '1'
   const fontRef = useRef<Font | null>(null)
   const kernelRef = useRef<ManifoldKernel | null>(null)
   const viewRef = useRef<ViewportHandle>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const buildGen = useRef(0)
+  const rawTrack = useRef<TrackPoint[] | null>(null)
+  const draftRef = useRef(initialDraft)
+  draftRef.current = draft
+  const holdTrack = useRef(false)
 
   useEffect(() => {
     let cancel = false
@@ -142,6 +160,8 @@ export function App() {
 
   function applyOrder(record: OrderRecord) {
     setResolution(record.resolution)
+    holdTrack.current = true
+    rawTrack.current = record.track
     setTrack(record.track)
     setStats(record.stats)
     setUsingSample(false)
@@ -161,6 +181,12 @@ export function App() {
       fields: record.fields,
       colors: record.colors,
       autoRotate: false,
+      frameEnabled: record.frameEnabled,
+      frameWidthMm: record.frameWidthMm,
+      frameHeightMm: record.frameHeightMm,
+      frameColor: record.frameColor,
+      osm: record.osm,
+      osmColors: record.osmColors,
     })
     setFrameToken(`order-${record.shape}-${record.sizeMm}-${Date.now()}`)
     setStatus('正在依訂製碼讀取地形…')
@@ -170,7 +196,9 @@ export function App() {
   function ingest(xml: string, filename: string, sample: boolean) {
     const parsed = parseGpx(xml, filename)
     setResolution(MODEL_RESOLUTION)
-    setTrack(prepareTrack(parsed.points))
+    rawTrack.current = parsed.points
+    const current = draftRef.current
+    setTrack(prepareTrack(parsed.points, { sizeMm: current.sizeMm, textEnabled: current.textEnabled }))
     setStats(parsed.stats)
     setUsingSample(sample)
     setError(null)
@@ -221,6 +249,57 @@ export function App() {
     }
   }, [ready, track, draft.shape, draft.sizeMm, draft.textEnabled, draft.routeWidthMm, draft.textAlign])
 
+  useEffect(() => {
+    if (!rawTrack.current) return
+    if (holdTrack.current) {
+      holdTrack.current = false
+      return
+    }
+    setTrack(prepareTrack(rawTrack.current, { sizeMm: draft.sizeMm, textEnabled: draft.textEnabled }))
+  }, [draft.sizeMm, draft.textEnabled])
+
+  useEffect(() => {
+    if (!ready || !track) return
+    const enabled = draft.osm.water || draft.osm.river || draft.osm.building || draft.osm.road
+    if (!enabled) {
+      setMapFeatures(null)
+      setOsmNote(null)
+      return
+    }
+    let cancel = false
+    const controller = new AbortController()
+    setOsmNote('正在讀取開放街圖…')
+    let box
+    try {
+      box = terrainBounds({
+        track,
+        shape: draft.shape,
+        sizeMm: draft.sizeMm,
+        textEnabled: draft.textEnabled,
+        routeWidthMm: draft.routeWidthMm,
+        textAlign: draft.textAlign,
+      })
+    } catch {
+      setOsmNote('這個尺寸排不下地圖圖層。')
+      return
+    }
+    fetchMapFeatures(box, controller.signal)
+      .then((features) => {
+        if (cancel) return
+        setMapFeatures(features)
+        setOsmNote(featureCount(features) ? null : '這附近的開放街圖資料很少，圖層可能是空的。')
+      })
+      .catch(() => {
+        if (cancel || controller.signal.aborted) return
+        setMapFeatures(null)
+        setOsmNote('開放街圖圖層暫時無法取得，這次先不含地圖。')
+      })
+    return () => {
+      cancel = true
+      controller.abort()
+    }
+  }, [ready, track, draft.shape, draft.sizeMm, draft.textEnabled, draft.routeWidthMm, draft.textAlign, draft.osm.water, draft.osm.river, draft.osm.building, draft.osm.road])
+
   const lines = useMemo(() => linesFromFields(draft.fields), [draft.fields])
 
   useEffect(() => {
@@ -247,6 +326,18 @@ export function App() {
           lines,
           font,
           resolution,
+          frameEnabled: draft.frameEnabled,
+          frameWidthMm: draft.frameWidthMm,
+          frameHeightMm: draft.frameHeightMm,
+          mapFeatures:
+            draft.osm.water || draft.osm.river || draft.osm.building || draft.osm.road
+              ? {
+                  water: draft.osm.water ? (mapFeatures?.water ?? []) : [],
+                  rivers: draft.osm.river ? (mapFeatures?.rivers ?? []) : [],
+                  buildings: draft.osm.building ? (mapFeatures?.buildings ?? []) : [],
+                  roads: draft.osm.road ? (mapFeatures?.roads ?? []) : [],
+                }
+              : null,
         })
         if (gen !== buildGen.current) return
         setModel(next)
@@ -274,6 +365,14 @@ export function App() {
     draft.textEnabled,
     draft.textHeightMm,
     draft.textAlign,
+    draft.frameEnabled,
+    draft.frameWidthMm,
+    draft.frameHeightMm,
+    draft.osm.water,
+    draft.osm.river,
+    draft.osm.building,
+    draft.osm.road,
+    mapFeatures,
     resolution,
   ])
 
@@ -328,6 +427,12 @@ export function App() {
         stats,
         track,
         resolution,
+        frameEnabled: draft.frameEnabled,
+        frameWidthMm: draft.frameWidthMm,
+        frameHeightMm: draft.frameHeightMm,
+        frameColor: draft.frameColor,
+        osm: draft.osm,
+        osmColors: draft.osmColors,
       })
       const code = await encodeOrder(record)
       const shareUrl = shareUrlFor(code)
@@ -362,11 +467,7 @@ export function App() {
     setBusy(true)
     setStatus('正在寫入 3MF…')
     try {
-      const bytes = await encode3mf([
-        { name: '底座與地形', color: draft.colors.terrain, mesh: model.base },
-        ...(model.route ? [{ name: '路線', color: draft.colors.route, mesh: model.route }] : []),
-        ...(model.text ? [{ name: '文字', color: draft.colors.text, mesh: model.text }] : []),
-      ])
+      const bytes = await encode3mf(modelParts(model, draft))
       download(bytes, `路印-${filename}.3mf`, 'model/3mf')
       setStatus('3MF 已下載')
       setNotice('3MF 已下載。三個零件已經對齊，進 Bambu Studio 再指定 AMS 槽位。')
@@ -383,7 +484,7 @@ export function App() {
     setBusy(true)
     setStatus('正在把零件併成單一 STL…')
     try {
-      const united = await unionMeshes([model.base, ...(model.route ? [model.route] : []), ...(model.text ? [model.text] : [])])
+      const united = await unionMeshes(modelParts(model, draft).map((part) => part.mesh))
       download(encodeStl(united), `路印-${filename}.stl`, 'model/stl')
       setStatus('STL 已下載')
       setNotice('STL 已下載，是合併後的單一實體。')
@@ -455,6 +556,8 @@ export function App() {
           ref={viewRef}
           model={model}
           colors={draft.colors}
+          osmColors={draft.osmColors}
+          frameColor={draft.frameColor}
           baseMm={draft.baseMm}
           autoRotate={draft.autoRotate}
           frameToken={frameToken}
@@ -472,6 +575,7 @@ export function App() {
           triangles={extent ? extent.triangles : null}
           warnings={model?.warnings ?? []}
           notice={notice}
+          osmNote={osmNote}
           busy={busy}
           onDraft={setDraft}
           onShape={onShape}
@@ -489,6 +593,18 @@ export function App() {
       {orderModal ? <OrderModal {...orderModal} onClose={() => setOrderModal(null)} /> : null}
     </div>
   )
+}
+
+const LAYER_NAMES = { water: '水域', river: '河流', building: '建物', road: '道路' } as const
+
+function modelParts(model: PlaqueModel, draft: Draft) {
+  return [
+    { name: '底座與地形', color: draft.colors.terrain, mesh: model.base },
+    ...(model.frame ? [{ name: '外框', color: draft.frameColor, mesh: model.frame }] : []),
+    ...(model.route ? [{ name: '路線', color: draft.colors.route, mesh: model.route }] : []),
+    ...(model.text ? [{ name: '文字', color: draft.colors.text, mesh: model.text }] : []),
+    ...model.layers.map((layer) => ({ name: LAYER_NAMES[layer.id], color: draft.osmColors[layer.id], mesh: layer.mesh })),
+  ]
 }
 
 function download(bytes: Uint8Array, filename: string, mime: string) {
