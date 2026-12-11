@@ -227,7 +227,14 @@ export const Viewport = forwardRef<ViewportHandle, ViewportProps>(function Viewp
     if (!model) return
     const baseMesh = new THREE.Mesh(
       paintBase(model.base, colors.base, colors.terrain, baseMm),
-      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.84, metalness: 0 }),
+      new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.84,
+        metalness: 0,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      }),
     )
     baseMesh.castShadow = true
     baseMesh.receiveShadow = true

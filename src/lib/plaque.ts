@@ -5,6 +5,7 @@ import { resamplePolyline } from './geo'
 import type { ManifoldKernel } from './kernel'
 import { getKernel } from './kernel'
 import { fitGeo, geoWindow, makeLayout, mmToLonLat, projectTrack, type GeoFit } from './layout'
+import { selectForPlaque } from './osm'
 import { polyBounds } from './shapes'
 import { layoutText, type TextLine } from './text'
 import type { DemGrid, MapFeatures, RenderMesh, ShapeId, TextAlign, TrackPoint } from './types'
@@ -246,16 +247,21 @@ export function buildPlaqueWith(kernel: ManifoldKernel, request: PlaqueRequest):
       const rim = Math.min(8, Math.max(0.8, request.frameWidthMm ?? 2.4))
       const frameTop = baseMm + Math.min(6, Math.max(0.4, request.frameHeightMm ?? 2))
       try {
-        const offset = outer.offset(-rim, 'Miter', 3)
-        if (!offset.isEmpty() && offset.area() > 20) {
-          inner = keep(offset)
+        const opening = outer.offset(-rim, 'Miter', 3)
+        const terrainFoot = opening.isEmpty() ? opening : opening.offset(-0.2, 'Miter', 3)
+        const footprint = !terrainFoot.isEmpty() && terrainFoot.area() > 20 ? terrainFoot : opening
+        if (!opening.isEmpty() && opening.area() > 20 && !footprint.isEmpty()) {
+          inner = keep(footprint)
           const wall = keep(outer.extrude(frameTop))
-          const hole = keep(inner.extrude(frameTop + 1))
+          const hole = keep(opening.extrude(frameTop + 1))
           const ring = keep(wall.subtract(hole))
+          if (footprint !== opening) opening.delete()
+          if (terrainFoot !== footprint && terrainFoot !== opening) terrainFoot.delete()
           if (!ring.isEmpty() && ring.volume() > 0.4) frame = shiftAboveBed(toPlainMesh(ring))
           else warnings.push('外框太薄，這次先不做外框。')
         } else {
-          offset.delete()
+          opening.delete()
+          if (terrainFoot !== opening) terrainFoot.delete()
           warnings.push('外框太寬，這次先不做外框。')
         }
       } catch {
@@ -364,46 +370,68 @@ export function buildPlaqueWith(kernel: ManifoldKernel, request: PlaqueRequest):
       }
       const projectRing = (ring: { lat: number; lon: number }[]) =>
         projectTrack(ring.map((point) => ({ ...point, ele: 0, time: null })), fit).map((point) => [point.x, point.y] as [number, number])
-      const addPolygons = (id: PlaqueLayer['id'], rings: { lat: number; lon: number }[][]) => {
-        const polygons = rings.map(projectRing).filter((ring) => ring.length >= 3)
-        if (!polygons.length) return
+      const wind = (ring: [number, number][], counterClockwise: boolean) => {
+        let area = 0
+        for (let i = 0; i < ring.length; i++) {
+          const next = ring[(i + 1) % ring.length]
+          area += ring[i][0] * next[1] - next[0] * ring[i][1]
+        }
+        return area > 0 === counterClockwise ? ring : [...ring].reverse()
+      }
+      const chosen = selectForPlaque(features, {
+        mmPerM: fit.mmPerM,
+        route: request.track,
+        box: geoWindow(fit),
+      })
+      const addPolygons = (id: PlaqueLayer['id'], polygons: { outer: { lat: number; lon: number }[]; holes: { lat: number; lon: number }[][] }[]) => {
+        const contours = polygons.flatMap((polygon) => {
+          const outer = wind(projectRing(polygon.outer), true)
+          if (outer.length < 3) return []
+          return [outer, ...polygon.holes.map((hole) => wind(projectRing(hole), false)).filter((hole) => hole.length >= 3)]
+        })
+        if (!contours.length) return
         try {
-          const section = new kernel.CrossSection(polygons as never, 'Positive')
+          const section = new kernel.CrossSection(contours as never, 'NonZero')
           const mesh = drape(section, 0.45)
           if (mesh) layers.push({ id, mesh })
         } catch {
           warnings.push('有一層開放街圖沒有貼上地形，這次先略過。')
         }
       }
+      const bufferLine = (line: [number, number][], radius: number): [number, number][] | null => {
+        if (line.length < 2) return null
+        const left: [number, number][] = []
+        const right: [number, number][] = []
+        for (let i = 0; i < line.length; i++) {
+          const prev = line[Math.max(0, i - 1)]
+          const next = line[Math.min(line.length - 1, i + 1)]
+          let dx = next[0] - prev[0]
+          let dy = next[1] - prev[1]
+          const length = Math.hypot(dx, dy) || 1
+          dx /= length
+          dy /= length
+          left.push([line[i][0] - dy * radius, line[i][1] + dx * radius])
+          right.push([line[i][0] + dy * radius, line[i][1] - dx * radius])
+        }
+        return wind([...left, ...right.reverse()], true)
+      }
       const addLines = (id: PlaqueLayer['id'], lines: { lat: number; lon: number }[][], radius: number) => {
-        const circles: Disposable[] = []
+        const ribbons = lines
+          .map((line) => bufferLine(projectRing(line), radius))
+          .filter((ribbon): ribbon is [number, number][] => Boolean(ribbon && ribbon.length >= 4))
+        if (!ribbons.length) return
         try {
-          for (const line of lines) {
-            const projected = projectTrack(line.map((point) => ({ ...point, ele: 0, time: null })), fit)
-            const samples = resamplePolyline(projected, Math.max(0.7, radius * 1.6))
-            for (const sample of samples) {
-              const circle = kernel.CrossSection.circle(radius, 8)
-              const moved = circle.translate([sample.x, sample.y])
-              if (moved !== circle) circle.delete()
-              circles.push(moved)
-              if (circles.length > 500) break
-            }
-            if (circles.length > 500) break
-          }
-          if (circles.length < 1) return
-          const union = circles.length === 1 ? circles[0] : kernel.CrossSection.union(circles as never)
-          if (circles.length > 1) for (const circle of circles) circle.delete()
-          const mesh = drape(union as never, 0.45)
+          const section = new kernel.CrossSection(ribbons as never, 'NonZero')
+          const mesh = drape(section, 0.45)
           if (mesh) layers.push({ id, mesh })
         } catch {
-          for (const circle of circles) circle.delete()
           warnings.push('有一層開放街圖沒有貼上地形，這次先略過。')
         }
       }
-      addPolygons('water', features.water)
-      addLines('river', features.rivers, 0.65)
-      addPolygons('building', features.buildings)
-      addLines('road', features.roads, 0.4)
+      addPolygons('water', chosen.water)
+      addLines('river', chosen.rivers, 0.65)
+      addPolygons('building', chosen.buildings)
+      addLines('road', chosen.roads, 0.4)
     }
 
     if (request.sizeMm > 240) warnings.push('最長邊超過 240 mm。P2S 底板是 256 mm，建議再留一點邊。')

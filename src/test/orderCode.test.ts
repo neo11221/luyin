@@ -16,6 +16,7 @@ import {
   shareUrlFor,
 } from '../lib/orderCode'
 import { buildPlaqueWith, type PlaqueModel } from '../lib/plaque'
+import { shapePolygon } from '../lib/shapes'
 import { linesFromFields } from '../lib/text'
 import type { RenderMesh, TrackStats } from '../lib/types'
 
@@ -210,6 +211,91 @@ describe('order code', () => {
     expect(decoded).toEqual(order)
     console.log(`marathon LY1 ${before.length} chars, LY2 ${after.length} chars, points ${order.track.length}`)
     expect(after.length).toBeLessThan(before.length)
+  })
+
+  function insidePolygon(poly: [number, number][], x: number, y: number): boolean {
+    let inside = false
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i][0]
+      const yi = poly[i][1]
+      const xj = poly[j][0]
+      const yj = poly[j][1]
+      const hit = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-12) + xi
+      if (hit) inside = !inside
+    }
+    return inside
+  }
+
+  it('keeps hex terrain inside the frame and round-trips it', async () => {
+    const order = sampleOrder({ shape: 'hex', textEnabled: false, textAlign: 'center', frameEnabled: true, frameWidthMm: 2.4, frameHeightMm: 2 })
+    const decoded = await decodeOrder(await encodeOrder(order))
+    const model = await build(decoded)
+    expect(model.frame).not.toBeNull()
+    expect(model.text).toBeNull()
+    const outer = shapePolygon('hex', order.sizeMm)
+    const positions = model.base.positions
+    let outside = 0
+    for (let i = 0; i < positions.length; i += 3) {
+      if (!insidePolygon(outer, positions[i], positions[i + 1])) outside += 1
+    }
+    expect(outside).toBe(0)
+    const again = await build(decoded)
+    expect(maxDelta(model.base, again.base)).toBe(0)
+    expect(maxDelta(model.frame, again.frame)).toBe(0)
+  })
+
+  it('reports shorter codes for 10 km and marathon routes', async () => {
+    function route(km: number, title: string) {
+      const count = Math.round(km * 800)
+      const points = Array.from({ length: count }, (_, index) => {
+        const along = (index / count) * km
+        return {
+          lat: 25.08 + along * 0.006 + Math.sin(along * 4) * 0.0012,
+          lon: 121.58 + along * 0.008 + Math.cos(along * 3) * 0.0008,
+          ele: 15 + Math.sin(along) * 30,
+          time: 1_700_000_000_000 + index * 1000,
+        }
+      })
+      const stats = roundedStats({
+        name: title,
+        distanceM: km * 1000,
+        elevationGainM: 180,
+        elapsedSec: km * 600,
+        movingSec: km * 540,
+        startTime: 1_700_000_000_000,
+        pointCount: points.length,
+      })
+      return captureOrder({
+        sizeId: 'm',
+        shape: 'hex',
+        sizeMm: 150,
+        baseMm: 3.2,
+        exaggeration: 2.8,
+        routeWidthMm: 1.8,
+        routeHeightMm: 1,
+        textEnabled: false,
+        textHeightMm: 0.8,
+        textAlign: 'center',
+        alignTouched: true,
+        frameEnabled: true,
+        fields: fieldsFromStats(stats, '林可恩'),
+        colors: { base: '#e7e0d4', terrain: '#cbbfa8', route: '#e23d2b', text: '#1c1916' },
+        osm: { water: true, river: true, building: true, road: true },
+        stats,
+        track: points,
+        resolution: 36,
+      })
+    }
+    const ten = route(10, '內湖十公里')
+    const marathon = route(42.2, '台北馬拉松')
+    const tenCode = await encodeOrder(ten)
+    const marathonCode = await encodeOrder(marathon)
+    expect(await decodeOrder(tenCode)).toEqual(ten)
+    expect(await decodeOrder(marathonCode)).toEqual(marathon)
+    console.log(`synthetic 10 km LY2 ${tenCode.length} chars, points ${ten.track.length}`)
+    console.log(`synthetic 42 km LY2 ${marathonCode.length} chars, points ${marathon.track.length}`)
+    expect(tenCode.length).toBeLessThan(492)
+    expect(marathonCode.length).toBeLessThan(700)
   })
 
   it('round-trips a frame without the nameplate', async () => {

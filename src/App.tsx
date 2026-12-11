@@ -292,7 +292,7 @@ export function App() {
       .catch(() => {
         if (cancel || controller.signal.aborted) return
         setMapFeatures(null)
-        setOsmNote('開放街圖暫時抓不到，這次先不含地圖圖層。')
+        setOsmNote('開放街圖圖層暫時無法取得，這次先不含地圖。')
       })
     return () => {
       cancel = true

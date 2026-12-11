@@ -111,13 +111,7 @@ export function toleranceMeters(points: TrackPoint[], sizeMm: number, textEnable
   const widthM = Math.max(0, maxLon - minLon) * 111_320 * Math.cos(mid)
   const span = Math.max(widthM, heightM, 80)
   const mapMm = Math.max(40, sizeMm * (textEnabled ? 0.58 : 0.84))
-  return Math.min(300, Math.max(2, (0.2 * span) / mapMm))
-}
-
-function medianTenth(points: TrackPoint[]): number {
-  const values = points.map((point) => (Number.isFinite(point.ele) ? point.ele : 0)).sort((a, b) => a - b)
-  const mid = values[Math.floor(values.length / 2)] ?? 0
-  return Math.round(mid * 10) / 10
+  return Math.min(300, Math.max(2, (0.3 * span) / mapMm))
 }
 
 interface MeterPoint {
@@ -157,8 +151,8 @@ function dpMeters(points: MeterPoint[], epsilonM: number): MeterPoint[] {
 }
 
 /**
- * Simplify to the plaque's 0.2 mm budget, then snap to whole meters.
- * Elevation is one median for the whole track: the live terrain is refetched.
+ * Simplify to about 0.3 mm on the plaque, then snap to whole meters.
+ * Elevation is not stored; the live terrain is refetched.
  * A second call returns the same coordinates.
  */
 export function prepareTrack(points: TrackPoint[], options?: { sizeMm?: number; textEnabled?: boolean }): TrackPoint[] {
@@ -187,19 +181,17 @@ export function prepareTrack(points: TrackPoint[], options?: { sizeMm?: number; 
     grid.push([x, y])
   }
   if (grid.length < 2) {
-    const ele = medianTenth(points)
     const first = unproject(0, 0, origin.lat, origin.lon)
     const lastMeters = project(points[points.length - 1].lat, points[points.length - 1].lon, origin.lat, origin.lon)
     const last = unproject(Math.round(lastMeters.x) - anchorX, Math.round(lastMeters.y) - anchorY, origin.lat, origin.lon)
     return [
-      { lat: first.lat, lon: first.lon, ele, time: null },
-      { lat: last.lat, lon: last.lon, ele, time: null },
+      { lat: first.lat, lon: first.lon, ele: 0, time: null },
+      { lat: last.lat, lon: last.lon, ele: 0, time: null },
     ]
   }
-  const ele = medianTenth(points)
   return grid.map(([x, y]) => {
     const geo = unproject(x, y, origin.lat, origin.lon)
-    return { lat: geo.lat, lon: geo.lon, ele, time: null }
+    return { lat: geo.lat, lon: geo.lon, ele: 0, time: null }
   })
 }
 
@@ -660,7 +652,7 @@ function defaultSlot(slot: (typeof COLOR_SLOTS)[number]): string {
   return DEFAULT_PLAQUE_COLORS[slot]
 }
 
-function trackGrid(points: TrackPoint[]): { lat0: number; lon0: number; xy: [number, number][]; ele: number } {
+function trackGrid(points: TrackPoint[]): { lat0: number; lon0: number; xy: [number, number][] } {
   const lat0 = Math.round(points[0].lat * 1e5)
   const lon0 = Math.round(points[0].lon * 1e5)
   const originLat = lat0 / 1e5
@@ -674,14 +666,13 @@ function trackGrid(points: TrackPoint[]): { lat0: number; lon0: number; xy: [num
     if (prev && prev[0] === x && prev[1] === y) continue
     xy.push([x, y])
   }
-  return { lat0, lon0, xy, ele: Math.round(points[0].ele * 10) }
+  return { lat0, lon0, xy }
 }
 
-function gridTrack(lat0: number, lon0: number, xy: [number, number][], eleDm: number): TrackPoint[] {
-  const ele = eleDm / 10
+function gridTrack(lat0: number, lon0: number, xy: [number, number][]): TrackPoint[] {
   return xy.map(([x, y]) => {
     const geo = unproject(x, y, lat0 / 1e5, lon0 / 1e5)
-    return { lat: geo.lat, lon: geo.lon, ele, time: null }
+    return { lat: geo.lat, lon: geo.lon, ele: 0, time: null }
   })
 }
 
@@ -757,7 +748,6 @@ function encodeBodyV2(order: OrderRecord): Uint8Array {
   const grid = trackGrid(order.track)
   writer.zigzag(grid.lat0)
   writer.zigzag(grid.lon0)
-  writer.zigzag(grid.ele)
   writer.varint(grid.xy.length)
   let px = 0
   let py = 0
@@ -815,7 +805,6 @@ function decodeBodyV2(bytes: Uint8Array): OrderRecord {
   const startTime = extra & 64 ? reader.varint() * 1000 : null
   const lat0 = reader.zigzag()
   const lon0 = reader.zigzag()
-  const ele = reader.zigzag()
   const count = reader.varint()
   if (count < 2 || count > 4000) throw new Error(BAD_CODE)
   const xy: [number, number][] = []
@@ -861,7 +850,7 @@ function decodeBodyV2(bytes: Uint8Array): OrderRecord {
     fields,
     colors,
     stats,
-    track: gridTrack(lat0, lon0, xy, ele),
+    track: gridTrack(lat0, lon0, xy),
     resolution,
     frameEnabled: (flags & 64) === 64,
     frameWidthMm,

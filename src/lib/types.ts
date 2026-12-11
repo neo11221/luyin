@@ -54,11 +54,17 @@ export interface LonLat {
   lon: number
 }
 
-/** Closed rings for water and buildings; open lines for rivers and roads. */
+/** A printable area. Outer is counter-clockwise; holes are clockwise. */
+export interface MapPolygon {
+  outer: LonLat[]
+  holes: LonLat[][]
+}
+
+/** Water and buildings are polygons. Rivers and roads are open lines. */
 export interface MapFeatures {
-  water: LonLat[][]
+  water: MapPolygon[]
   rivers: LonLat[][]
-  buildings: LonLat[][]
+  buildings: MapPolygon[]
   roads: LonLat[][]
 }
 
