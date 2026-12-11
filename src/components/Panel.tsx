@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { shippingNote, sizes } from '../config.js'
-import type { DemSource, PlaqueColors, PlaqueFields, ShapeId, TextAlign, TrackStats } from '../lib/types'
+import type { DemSource, OsmColors, OsmToggles, PlaqueColors, PlaqueFields, ShapeId, TextAlign, TrackStats } from '../lib/types'
 import { formatDistanceKm, formatDurationWords } from '../lib/format'
 
 export interface Draft {
@@ -17,6 +17,12 @@ export interface Draft {
   fields: PlaqueFields
   colors: PlaqueColors
   autoRotate: boolean
+  frameEnabled: boolean
+  frameWidthMm: number
+  frameHeightMm: number
+  frameColor: string
+  osm: OsmToggles
+  osmColors: OsmColors
 }
 
 const SHAPES: { id: ShapeId; label: string }[] = [
@@ -61,6 +67,7 @@ interface PanelProps {
   triangles: number | null
   warnings: string[]
   notice: string | null
+  osmNote: string | null
   busy: boolean
   onDraft: (draft: Draft) => void
   onShape: (shape: ShapeId) => void
@@ -85,6 +92,7 @@ export function Panel({
   triangles,
   warnings,
   notice,
+  osmNote,
   busy,
   onDraft,
   onShape,
@@ -291,8 +299,65 @@ export function Panel({
             />
           </>
         ) : (
-          <p className="muted">文字關掉時，整面都做成地形。</p>
+          <>
+            <p className="muted">文字關掉時，可以改成外框，讓地形坐在凸起的邊裡。</p>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={draft.frameEnabled}
+                onChange={(event) => set({ frameEnabled: event.target.checked })}
+              />
+              外框
+            </label>
+            {draft.frameEnabled ? (
+              <>
+                <Slider
+                  label="框寬"
+                  unit="mm"
+                  min={0.8}
+                  max={6}
+                  step={0.1}
+                  value={draft.frameWidthMm}
+                  onChange={(frameWidthMm) => set({ frameWidthMm })}
+                />
+                <Slider
+                  label="框高"
+                  unit="mm"
+                  min={0.6}
+                  max={4}
+                  step={0.1}
+                  value={draft.frameHeightMm}
+                  onChange={(frameHeightMm) => set({ frameHeightMm })}
+                />
+                <ColorField label="外框" value={draft.frameColor} onChange={(frameColor) => set({ frameColor })} />
+              </>
+            ) : null}
+          </>
         )}
+      </section>
+
+      <section>
+        <h3>地圖圖層</h3>
+        <p className="muted">從開放街圖貼上水域、河流、建物和道路。每一層會變成 3MF 裡的獨立零件。</p>
+        {(['water', 'river', 'building', 'road'] as const).map((id) => (
+          <div className="layer" key={id}>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={draft.osm[id]}
+                onChange={(event) => set({ osm: { ...draft.osm, [id]: event.target.checked } })}
+              />
+              {id === 'water' ? '水域' : id === 'river' ? '河流' : id === 'building' ? '建物' : '道路'}
+            </label>
+            <input
+              type="color"
+              value={draft.osmColors[id]}
+              aria-label={id === 'water' ? '水域顏色' : id === 'river' ? '河流顏色' : id === 'building' ? '建物顏色' : '道路顏色'}
+              onChange={(event) => set({ osmColors: { ...draft.osmColors, [id]: event.target.value } })}
+            />
+          </div>
+        ))}
+        {osmNote ? <p className="notice">{osmNote}</p> : null}
       </section>
 
       <section>

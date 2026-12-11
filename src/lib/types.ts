@@ -35,6 +35,33 @@ export interface PlaqueColors {
   text: string
 }
 
+export interface OsmToggles {
+  water: boolean
+  river: boolean
+  building: boolean
+  road: boolean
+}
+
+export interface OsmColors {
+  water: string
+  river: string
+  building: string
+  road: string
+}
+
+export interface LonLat {
+  lat: number
+  lon: number
+}
+
+/** Closed rings for water and buildings; open lines for rivers and roads. */
+export interface MapFeatures {
+  water: LonLat[][]
+  rivers: LonLat[][]
+  buildings: LonLat[][]
+  roads: LonLat[][]
+}
+
 export interface DemGrid {
   cols: number
   rows: number
